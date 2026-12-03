@@ -62,7 +62,7 @@ def energy(M, v): return 0.5 * (v * v).sum(1) - phi(v @ M.T)
 def lmax(M, V, iters=20, grad=True):
     """Largest eigenvalue of J_T(v) = M^T diag(h) M for each row of V, via the N x N matrix S M M^T S (S = diag(sqrt h))."""
     MMt = M @ M.T
-    s = hdiag(V @ M.T).clamp(min=0).sqrt()
+    s = hdiag(V @ M.T).clamp(min=1e-12).sqrt()   # clamp > 0 keeps the sqrt gradient finite at saturated units
     with torch.no_grad():
         sd, G = s.detach(), MMt.detach()
         u = torch.randn_like(sd); u = u / u.norm(dim=1, keepdim=True).clamp(min=1e-12)
@@ -73,7 +73,7 @@ def lmax(M, V, iters=20, grad=True):
 
 def frob(M, V):
     MMt = M @ M.T; h = hdiag(V @ M.T)
-    return ((h @ (MMt ** 2)) * h).sum(1).clamp(min=0).sqrt()  # ||J_T||_F = ||S M M^T S||_F
+    return ((h @ (MMt ** 2)) * h).sum(1).clamp(min=1e-12).sqrt()  # ||J_T||_F = ||S M M^T S||_F
 
 M = torch.nn.Parameter(torch.randn(N, d, device=dev) / d ** 0.5)
 W = torch.nn.Linear(d, 10).to(dev)

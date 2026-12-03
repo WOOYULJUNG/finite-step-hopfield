@@ -58,7 +58,7 @@ def traj(M, v):
 def energy(M, v): return 0.5 * (v * v).sum(-1) - phi(v @ M.transpose(1, 2))
 def lmax(M, V, iters=20, grad=True):
     MMt = M @ M.transpose(1, 2)                       # (S,N,N)
-    s = hdiag(V @ M.transpose(1, 2)).clamp(min=0).sqrt()  # (S,B,N)
+    s = hdiag(V @ M.transpose(1, 2)).clamp(min=1e-12).sqrt()  # (S,B,N); clamp > 0 keeps the sqrt gradient finite
     with torch.no_grad():
         sd, G = s.detach(), MMt.detach()
         u = torch.randn_like(sd); u = u / u.norm(dim=-1, keepdim=True).clamp(min=1e-12)
@@ -68,7 +68,7 @@ def lmax(M, V, iters=20, grad=True):
     return (u * (s * ((s * u) @ MMt))).sum(-1)       # (S,B)
 def frob(M, V):
     MMt = M @ M.transpose(1, 2); h = hdiag(V @ M.transpose(1, 2))
-    return ((h @ (MMt ** 2)) * h).sum(-1).clamp(min=0).sqrt()
+    return ((h @ (MMt ** 2)) * h).sum(-1).clamp(min=1e-12).sqrt()
 
 gens = [torch.Generator(device=dev).manual_seed(1000 * methods.index(m) + s) for m, s in models]
 M0 = torch.stack([torch.randn(N, d, generator=gens[i], device=dev) / d ** 0.5 for i in range(S)])
@@ -76,10 +76,13 @@ W0 = torch.stack([(torch.rand(d, 10, generator=gens[i], device=dev) * 2 - 1) / d
 M = torch.nn.Parameter(M0); Wt = torch.nn.Parameter(W0); bt = torch.nn.Parameter(torch.zeros(S, 1, 10, device=dev))
 def readout(v): return v @ Wt + bt
 opt = torch.optim.Adam([M, Wt, bt], a.lr)
-u_lip = torch.randn(S, N, 1, device=dev); u_lip = u_lip / u_lip.norm(dim=1, keepdim=True)
 n = len(Xtr); log = []; t0 = time.time()
 is_q, is_f, is_l = [(meth_idx == methods.index(mm)).float() if mm in methods else torch.zeros(S, device=dev)
                     for mm in ('jacq', 'jacf', 'lip')]
+# each penalty is computed only for the models that use it: a penalty computed for every model and multiplied by 0
+# turns an infinite sqrt gradient at a saturated unit into NaN for all models in the batch
+iq, i_f, il = [torch.nonzero(t, as_tuple=True)[0] for t in (is_q, is_f, is_l)]
+u_lip = torch.randn(len(il), N, 1, device=dev); u_lip = u_lip / u_lip.norm(dim=1, keepdim=True)
 for ep in range(a.epochs):
     perms = torch.stack([torch.randperm(n, generator=gens[i], device=dev) for i in range(S)])
     tot = torch.zeros(3, S, device=dev); nb = 0
@@ -89,13 +92,14 @@ for ep in range(a.epochs):
         ce = F.cross_entropy(readout(vs[-1]).reshape(-1, 10), y.reshape(-1), reduction='none').reshape(S, -1).mean(1)
         states = torch.cat(vs[:-1], 1)
         x = torch.zeros(S, device=dev)
-        if is_q.any(): x = x + is_q * torch.quantile(lmax(M, states), a.q, dim=1)
-        if is_f.any(): x = x + is_f * frob(M, states).mean(1)
-        if is_l.any():
+        if len(iq): x = x.index_add(0, iq, torch.quantile(lmax(M[iq], states[iq]), a.q, dim=1))
+        if len(i_f): x = x.index_add(0, i_f, frob(M[i_f], states[i_f]).mean(1))
+        if len(il):
+            Ml = M[il]
             with torch.no_grad():
-                G = (M @ M.transpose(1, 2)).detach()
+                G = (Ml @ Ml.transpose(1, 2)).detach()
                 for _ in range(5): u_lip = G @ u_lip; u_lip = u_lip / u_lip.norm(dim=1, keepdim=True)
-            x = x + is_l * L_PHI * (u_lip.transpose(1, 2) @ (M @ M.transpose(1, 2)) @ u_lip).reshape(S)
+            x = x.index_add(0, il, L_PHI * (u_lip.transpose(1, 2) @ (Ml @ Ml.transpose(1, 2)) @ u_lip).reshape(-1))
         pen = a.lam * F.relu(x - a.m) ** 2 * (is_q + is_f + is_l)
         loss = (ce + pen).sum()
         opt.zero_grad(); loss.backward(); opt.step()
